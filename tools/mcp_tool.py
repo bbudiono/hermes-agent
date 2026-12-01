@@ -467,6 +467,24 @@ def _exc_str(exc: BaseException) -> str:
     return text if text else repr(exc)
 
 
+async def _cancel_waiters(*tasks: "asyncio.Future") -> None:
+    """Cancel and reap leftover waiter tasks from a ``finally:`` block.
+
+    During teardown the ``finally:`` can run after the loop has closed; then
+    ``cancel()`` itself raises ``RuntimeError: Event loop is closed`` and the
+    process exits non-zero after its work is done (repo_ecosystem_agents#1739).
+    A waiter on a closed loop has nothing left to cancel, so it is skipped.
+    """
+    for t in tasks:
+        if t.done() or t.get_loop().is_closed():
+            continue
+        t.cancel()
+        try:
+            await t
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
 # JSON-RPC "method not found" — the error a server returns when it does not
 # implement a requested method (e.g. a tool-capable server that never wired up
 # the optional ``ping`` utility). Defined locally with a fallback so detection
@@ -2153,13 +2171,7 @@ class MCPServerTask:
                         self._reconnect_event.set()
                         break
         finally:
-            for t in (shutdown_task, reconnect_task):
-                if not t.done():
-                    t.cancel()
-                    try:
-                        await t
-                    except (asyncio.CancelledError, Exception):
-                        pass
+            await _cancel_waiters(shutdown_task, reconnect_task)
 
         if self._shutdown_event.is_set():
             return "shutdown"
@@ -2197,13 +2209,7 @@ class MCPServerTask:
                 timeout=timeout,
             )
         finally:
-            for t in (shutdown_task, reconnect_task):
-                if not t.done():
-                    t.cancel()
-                    try:
-                        await t
-                    except (asyncio.CancelledError, Exception):
-                        pass
+            await _cancel_waiters(shutdown_task, reconnect_task)
         if self._shutdown_event.is_set():
             return "shutdown"
         self._reconnect_event.clear()
